@@ -260,6 +260,39 @@ same configured training and evaluation settings and log validation loss,
 character-level perplexity, and training time for each. Comparison mode does
 not generate a text sample; single-model mode does.
 
+## Results
+
+One `compare` run with the settings in `config.json` (5,000 steps each,
+batch 64, context 128, `n_embd` 128, 4 heads, 4 GPT layers, seed 1337) on
+WikiText-103: 524 million training characters, 1.1 million validation
+characters, 44 distinct characters. It ran on a laptop CPU with 12 threads;
+no GPU.
+
+| Model | Parameters | Validation loss | Validation perplexity | Training time |
+|---|---:|---:|---:|---:|
+| bigram | 1,936 | 2.402 | 11.05 | 10 s |
+| single_head | 76,844 | 2.292 | 9.89 | 68 s |
+| multi_head | 93,356 | 1.989 | 7.31 | 112 s |
+| gpt | 819,500 | 1.331 | 3.78 | 23 min |
+
+How to read it:
+
+- Perplexity is roughly how many characters the model is still choosing
+  between at each step. Guessing uniformly among the 44 characters gives 44;
+  the untrained attention models start at 44–48 (the bigram at 80).
+- Looking back at earlier characters (attention) helps: single-head beats the
+  bigram, which only sees the current character.
+- Several heads help more than one, for almost the same parameter count.
+- The GPT model (stacked attention blocks with feed-forward layers, residual
+  connections and layer norm) halves the perplexity again, with about 9 times
+  the parameters and about 12 times the training time of multi-head.
+- Training and validation loss stay close for every model (validation is even
+  slightly lower), so none of them overfits in 5,000 steps. The GPT validation
+  loss was still falling at the end; a longer run would improve it.
+
+Timings are from one machine that was also in normal use; compare them with
+each other, not across computers.
+
 ## What happens during training
 
 The corpus is treated as a long stream of character IDs. For each training
