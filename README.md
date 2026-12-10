@@ -1,5 +1,10 @@
 # Character-Level Language Models
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white)
+![NumPy](https://img.shields.io/badge/NumPy-013243?logo=numpy&logoColor=white)
+
 A small PyTorch project for learning how language models work. It is designed
 to train character-level models on any compatible plain-text dataset you
 provide, rather than being tied to one corpus. It includes a bigram model and
