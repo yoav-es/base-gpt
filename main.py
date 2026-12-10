@@ -56,6 +56,8 @@ def main() -> None:
     )
     if device.type == "cuda":
         logger.info("Using GPU: %s", torch.cuda.get_device_name(device))
+    elif device.type == "xpu":
+        logger.info("Using Intel GPU: %s", torch.xpu.get_device_name(device))
     else:
         cpu_name = platform.processor() or platform.machine() or "unknown model"
         logger.info("Using CPU: %s", cpu_name)

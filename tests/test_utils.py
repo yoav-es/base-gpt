@@ -238,7 +238,7 @@ def test_train_model_updates_parameters_and_logs_progress(caplog):
     ]
 
     with caplog.at_level(logging.INFO, logger="utils"):
-        train_model(
+        losses, training_seconds = train_model(
             model=model,
             optimizer=optimizer,
             train_data=train_data,
@@ -260,6 +260,8 @@ def test_train_model_updates_parameters_and_logs_progress(caplog):
     assert "validation loss" in caplog.text
     assert "validation perplexity" in caplog.text
     assert "Training complete" in caplog.text
+    assert set(losses) == {"train", "val"}
+    assert training_seconds >= 0
 
 
 def test_compare_models_trains_and_reports_all_models(tiny_config, caplog):
@@ -276,9 +278,10 @@ def test_compare_models_trains_and_reports_all_models(tiny_config, caplog):
             device=torch.device("cpu"),
         )
 
-    assert set(results) == {"bigram", "single_head", "multi_head"}
+    assert set(results) == {"bigram", "single_head", "multi_head", "gpt"}
     for metrics in results.values():
         assert set(metrics) == {
+            "parameters",
             "train_loss",
             "validation_loss",
             "train_perplexity",
@@ -290,3 +293,43 @@ def test_compare_models_trains_and_reports_all_models(tiny_config, caplog):
             calculate_perplexity(metrics["validation_loss"])
         )
     assert "Model comparison" in caplog.text
+
+
+def test_estimate_loss_uses_the_same_batches_every_time():
+    # Same model, same weights: two evaluations must give identical numbers,
+    # so changes in validation loss during training come from the model.
+    train_data = torch.arange(200, dtype=torch.uint8) % 10
+    validation_data = torch.arange(200, dtype=torch.uint8) % 10
+    model = BigramLanguageModel(vocab_size=10)
+    arguments = dict(
+        model=model,
+        train_data=train_data,
+        val_data=validation_data,
+        batch_size=4,
+        block_size=8,
+        eval_iters=3,
+        device=torch.device("cpu"),
+    )
+
+    torch.manual_seed(1)
+    first = estimate_loss(**arguments)
+    torch.manual_seed(2)  # the training RNG state must not matter
+    second = estimate_loss(**arguments)
+
+    assert first == second
+
+
+def test_select_device_auto_uses_xpu_when_there_is_no_cuda(tiny_config, monkeypatch):
+    tiny_config["device"] = "auto"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr("utils.xpu_available", lambda: True)
+
+    assert select_device(tiny_config) == torch.device("xpu")
+
+
+def test_select_device_rejects_unavailable_xpu(tiny_config, monkeypatch):
+    tiny_config["device"] = "xpu"
+    monkeypatch.setattr("utils.xpu_available", lambda: False)
+
+    with pytest.raises(RuntimeError, match="download.pytorch.org/whl/xpu"):
+        select_device(tiny_config)

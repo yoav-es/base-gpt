@@ -18,6 +18,7 @@ def tiny_config() -> RunConfig:
         "validation_file": "validation.txt",
         "n_embd": 8,
         "n_head": 2,
+        "n_layer": 2,
         "batch_size": 2,
         "block_size": 4,
         "learning_rate": 0.001,

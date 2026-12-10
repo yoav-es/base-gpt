@@ -17,7 +17,9 @@ from utils import (
 )
 
 
-@pytest.mark.parametrize("model_name", ["bigram", "single_head", "multi_head"])
+@pytest.mark.parametrize(
+    "model_name", ["bigram", "single_head", "multi_head", "gpt"]
+)
 def test_tiny_corpus_train_generate_integration(
     tmp_path,
     tiny_config,
@@ -123,6 +125,7 @@ def test_main_runs_model_comparison_when_configured(
     assert "bigram | validation loss" in caplog.text
     assert "single_head | validation loss" in caplog.text
     assert "multi_head | validation loss" in caplog.text
+    assert "gpt | validation loss" in caplog.text
 
 
 def test_stress_prepare_data_batches_and_attention_near_block_size(tmp_path):

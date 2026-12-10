@@ -12,6 +12,7 @@ from torch import Tensor, nn
 
 from model import (
     BigramLanguageModel,
+    GPTLanguageModel,
     MultiHeadLanguageModel,
     SingleHeadLanguageModel,
 )
@@ -23,15 +24,16 @@ _CLEANER = re.compile(r'[^a-zA-Z\s,.:;?_&$!"()\-\*\[\]]')
 class RunConfig(TypedDict):
     """Settings loaded from config.json for one training run."""
 
-    model: Literal["bigram", "single_head", "multi_head", "compare"]
+    model: Literal["bigram", "single_head", "multi_head", "gpt", "compare"]
     optimizer: Literal["adam", "adamw"]
-    device: Literal["auto", "cpu", "cuda"]
+    device: Literal["auto", "cpu", "cuda", "xpu"]
     seed: int
     max_new_tokens: int
     train_file: str
     validation_file: str
     n_embd: int
     n_head: int
+    n_layer: int
     batch_size: int
     block_size: int
     learning_rate: float
@@ -44,8 +46,14 @@ LanguageModel = Union[
     BigramLanguageModel,
     SingleHeadLanguageModel,
     MultiHeadLanguageModel,
+    GPTLanguageModel,
 ]
-ModelName = Literal["bigram", "single_head", "multi_head"]
+ModelName = Literal["bigram", "single_head", "multi_head", "gpt"]
+MODEL_NAMES: tuple[ModelName, ...] = ("bigram", "single_head", "multi_head", "gpt")
+
+# Evaluation always uses the same batches (drawn with this seed), so a change
+# in validation loss reflects the model, not which batches were sampled.
+EVAL_SEED = 2024
 
 
 def clean_text(text: str) -> str:
@@ -170,10 +178,18 @@ def create_model(
             n_head=config["n_head"],
             block_size=config["block_size"],
         )
+    if selected_model == "gpt":
+        return GPTLanguageModel(
+            vocab_size=vocab_size,
+            n_embd=config["n_embd"],
+            n_head=config["n_head"],
+            n_layer=config["n_layer"],
+            block_size=config["block_size"],
+        )
 
     raise ValueError(
         f"Unknown model {selected_model!r}. Choose 'bigram', 'single_head', "
-        "or 'multi_head'."
+        "'multi_head' or 'gpt'."
     )
 
 
@@ -194,15 +210,45 @@ def create_optimizer(
     )
 
 
+def xpu_available() -> bool:
+    """Return True when PyTorch can use an Intel GPU (Arc, or Core Ultra graphics).
+
+    Intel GPUs are supported by PyTorch itself as the "xpu" device since
+    PyTorch 2.5 (Windows and Linux). They need the XPU build of PyTorch, not
+    the default CPU build and not the older Intel Extension for PyTorch:
+        pip install torch --index-url https://download.pytorch.org/whl/xpu
+    """
+    return hasattr(torch, "xpu") and torch.xpu.is_available()
+
+
 def select_device(config: RunConfig) -> torch.device:
-    """Choose the configured execution device, checking CUDA availability."""
+    """Choose the configured device: auto picks CUDA, then Intel XPU, then CPU."""
     device_name = config["device"]
     if device_name == "auto":
-        device_name = "cuda" if torch.cuda.is_available() else "cpu"
+        if torch.cuda.is_available():
+            device_name = "cuda"
+        elif xpu_available():
+            device_name = "xpu"
+        else:
+            device_name = "cpu"
     elif device_name == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested, but it is not available.")
+    elif device_name == "xpu" and not xpu_available():
+        raise RuntimeError(
+            "XPU (Intel GPU) was requested, but it is not available. Install the "
+            "XPU build of PyTorch: pip install torch --index-url "
+            "https://download.pytorch.org/whl/xpu"
+        )
 
     return torch.device(device_name)
+
+
+def synchronize(device: torch.device) -> None:
+    """Wait for queued GPU work to finish, so timings measure real work."""
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device.type == "xpu":
+        torch.xpu.synchronize(device)
 
 
 def get_batch(
@@ -212,8 +258,12 @@ def get_batch(
     batch_size: int,
     block_size: int,
     device: torch.device,
+    generator: Optional[torch.Generator] = None,
 ) -> tuple[Tensor, Tensor]:
-    """Sample input sequences and their next-character targets."""
+    """Sample input sequences and their next-character targets.
+
+    Pass a seeded generator to draw the same batches every time.
+    """
     if split == "train":
         data = train_data
     elif split == "val":
@@ -227,7 +277,7 @@ def get_batch(
             "to create a batch."
         )
 
-    starts = torch.randint(len(data) - block_size, (batch_size,))
+    starts = torch.randint(len(data) - block_size, (batch_size,), generator=generator)
     inputs = torch.stack(
         [data[start : start + block_size] for start in starts]
     )
@@ -249,16 +299,26 @@ def estimate_loss(
     eval_iters: int,
     device: torch.device,
 ) -> dict[str, float]:
-    """Estimate average loss without updating model weights."""
+    """Estimate average loss without updating model weights.
+
+    Uses the same fixed batches on every call (see EVAL_SEED).
+    """
     was_training = model.training
     model.eval()
     losses = {}
 
     for split in ("train", "val"):
+        generator = torch.Generator().manual_seed(EVAL_SEED)
         split_losses = torch.zeros(eval_iters)
         for iteration in range(eval_iters):
             inputs, targets = get_batch(
-                split, train_data, val_data, batch_size, block_size, device
+                split,
+                train_data,
+                val_data,
+                batch_size,
+                block_size,
+                device,
+                generator=generator,
             )
             _, loss = model(inputs, targets)
             split_losses[iteration] = loss.item()
@@ -279,11 +339,21 @@ def train_model(
     eval_interval: int,
     eval_iters: int,
     device: torch.device,
-) -> None:
-    """Train the model and log periodic training and validation losses."""
+) -> tuple[dict[str, float], float]:
+    """Train the model and log periodic training and validation losses.
+
+    Returns the final losses and the training time in seconds, which leaves
+    out the time spent on evaluation.
+    """
     logger.info("Starting training for %s steps.", max_iters)
+    losses: dict[str, float] = {}
+    eval_seconds = 0.0
+    synchronize(device)
+    start_time = time.perf_counter()
     for iteration in range(max_iters):
         if iteration % eval_interval == 0 or iteration == max_iters - 1:
+            synchronize(device)
+            eval_start = time.perf_counter()
             losses = estimate_loss(
                 model,
                 train_data,
@@ -293,6 +363,7 @@ def train_model(
                 eval_iters,
                 device,
             )
+            eval_seconds += time.perf_counter() - eval_start
             train_perplexity = calculate_perplexity(losses["train"])
             validation_perplexity = calculate_perplexity(losses["val"])
             logger.info(
@@ -313,8 +384,10 @@ def train_model(
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         optimizer.step()
+    synchronize(device)
+    training_seconds = time.perf_counter() - start_time - eval_seconds
     logger.info("Training complete.")
-    logger.info("Training complete.")
+    return losses, training_seconds
 
 
 def compare_models(
@@ -326,13 +399,8 @@ def compare_models(
 ) -> dict[str, dict[str, float]]:
     """Train each model with shared settings and log validation comparisons."""
     results = {}
-    model_names: tuple[ModelName, ...] = (
-        "bigram",
-        "single_head",
-        "multi_head",
-    )
 
-    for model_name in model_names:
+    for model_name in MODEL_NAMES:
         torch.manual_seed(config["seed"])
         model = create_model(config, vocab_size, model_name).to(device)
         optimizer = create_optimizer(config, model)
@@ -340,11 +408,13 @@ def compare_models(
         # Re-seed after model initialization so each model sees the same
         # sequence of randomly sampled training and evaluation batches.
         torch.manual_seed(config["seed"] + 1)
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
-        start_time = time.perf_counter()
-        logger.info("Comparing model: %s", model_name)
-        train_model(
+        parameter_count = sum(p.numel() for p in model.parameters())
+        logger.info(
+            "Comparing model: %s (%s parameters)",
+            model_name,
+            f"{parameter_count:,}",
+        )
+        losses, training_seconds = train_model(
             model=model,
             optimizer=optimizer,
             train_data=train_data,
@@ -356,19 +426,8 @@ def compare_models(
             eval_iters=config["eval_iters"],
             device=device,
         )
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
-        training_seconds = time.perf_counter() - start_time
-        losses = estimate_loss(
-            model=model,
-            train_data=train_data,
-            val_data=val_data,
-            batch_size=config["batch_size"],
-            block_size=config["block_size"],
-            eval_iters=config["eval_iters"],
-            device=device,
-        )
         results[model_name] = {
+            "parameters": parameter_count,
             "train_loss": losses["train"],
             "validation_loss": losses["val"],
             "train_perplexity": calculate_perplexity(losses["train"]),
@@ -380,11 +439,12 @@ def compare_models(
     for model_name, metrics in results.items():
         logger.info(
             "%s | validation loss: %.4f | validation perplexity: %.4f "
-            "| training time: %.2fs",
+            "| training time: %.2fs | parameters: %s",
             model_name,
             metrics["validation_loss"],
             metrics["validation_perplexity"],
             metrics["training_seconds"],
+            f"{metrics['parameters']:,}",
         )
 
     return results

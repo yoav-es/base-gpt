@@ -1,5 +1,6 @@
 # Character-Level Language Models
 
+[![CI](https://github.com/yoav-es/base-gpt/actions/workflows/ci.yml/badge.svg)](https://github.com/yoav-es/base-gpt/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
 ![PyTorch](https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white)
@@ -7,9 +8,15 @@
 
 A small PyTorch project for learning how language models work. It is designed
 to train character-level models on any compatible plain-text dataset you
-provide, rather than being tied to one corpus. It includes a bigram model and
-single-head and multi-head causal self-attention models. The default
-configuration compares all three. WikiText-103 is one example dataset.
+provide, rather than being tied to one corpus. It builds up from a bigram
+model, through single-head and multi-head causal self-attention, to a small
+GPT (stacked transformer blocks). The default configuration trains and
+compares all four. WikiText-103 is one example dataset.
+
+Based on a Codecademy course project, which follows Andrej Karpathy's lecture
+[Let's build GPT: from scratch, in code, spelled out](https://www.youtube.com/watch?v=kCc8FmEb1nY).
+Added here: the GPT blocks, the model comparison, the streaming data
+preparation, Intel GPU support and the tests.
 
 ## What the program does
 
@@ -18,11 +25,11 @@ configuration compares all three. WikiText-103 is one example dataset.
    in `utils.py`.
 3. Builds a character vocabulary from the training split and encodes the
    corpus as compact token IDs.
-4. Trains either the selected model or all three models when `model` is set to
+4. Trains either the selected model or all four models when `model` is set to
    `compare`.
 5. Logs training and validation loss and character-level perplexity during
    training. Comparison mode also logs a validation-metric summary for all
-   three models; single-model mode generates and logs a text sample afterward.
+   four models; single-model mode generates and logs a text sample afterward.
 
 The program uses training and validation splits; it does not currently load a
 test split.
@@ -36,7 +43,7 @@ flowchart TD
     C --> D[utils.py: build vocabulary and encode]
     D --> E[Training and validation token IDs]
     E --> F{Model setting}
-    F -->|compare| G[Train bigram, single-head, and multi-head]
+    F -->|compare| G[Train bigram, single-head, multi-head, and GPT]
     G --> H[Log validation loss, perplexity, and training time]
     F -->|one model| I[Train selected model]
     I --> J[Log training and validation loss and perplexity]
@@ -50,7 +57,7 @@ flowchart TD
 
 ```text
 main.py               Load settings and data, then train, compare, or generate
-model.py              Bigram, single-head, and multi-head model classes
+model.py              Bigram, single-head, multi-head, and GPT model classes
 head.py               Single and multi-head causal self-attention layers
 utils.py              Text encoding, batches, loss estimation, and training
 config.json           Model selection and training settings
@@ -126,8 +133,9 @@ Tests use small temporary text files and synthetic token streams; they do not
 train on a full corpus. The CUDA integration check is skipped when CUDA is
 unavailable.
 
-With `device` set to `auto`, the script selects CUDA when available and
-otherwise uses the CPU. You can also explicitly select `cpu` or `cuda`.
+With `device` set to `auto`, the script selects an NVIDIA GPU (CUDA) when
+available, then an Intel GPU (XPU), and otherwise the CPU. You can also
+explicitly select `cpu`, `cuda` or `xpu`.
 Training can take a while, especially on CPU. Timestamped progress messages,
 loss values, device selection, the CPU or GPU model name, and generated text
 are logged to the terminal. The PyTorch log also reports whether CUDA is
@@ -156,6 +164,31 @@ returns `True`; otherwise it logs that it is using the CPU. Set
 instead of silently running on CPU. `main.py` logs the PyTorch version, CUDA
 build, CUDA availability, and the selected CPU or GPU model.
 
+### Running on an Intel GPU (Arc, or Core Ultra graphics)
+
+Since PyTorch 2.5, Intel GPUs are supported by PyTorch itself, as the `xpu`
+device, on Windows and Linux. This replaces the older, separate Intel
+Extension for PyTorch (IPEX) and DirectML routes; you need neither. Install
+the XPU build of PyTorch in the activated virtual environment (check the
+[PyTorch installation selector](https://pytorch.org/get-started/locally/) for
+the current command):
+
+```powershell
+python -m pip install torch --index-url https://download.pytorch.org/whl/xpu
+```
+
+Then check that it sees the GPU:
+
+```powershell
+python -c "import torch; print('XPU available:', torch.xpu.is_available()); print('GPU:', torch.xpu.get_device_name(0) if torch.xpu.is_available() else 'not detected')"
+```
+
+With `"device": "auto"`, training then runs on the Intel GPU; `"device": "xpu"`
+requires it and stops with an error if it is unavailable. An integrated GPU
+shares memory, power and cooling with the CPU and also draws the screen, so
+the computer can feel sluggish while training. A lower `eval_iters` and a
+smaller `block_size` reduce the load.
+
 ## How text is prepared
 
 The program reads the configured training and validation files as existing
@@ -176,10 +209,10 @@ including digits, are removed.
 
 `config.json` controls the training loop:
 
-- `model`: `bigram`, `single_head`, `multi_head`, or `compare` to run all
-  three models in sequence.
+- `model`: `bigram`, `single_head`, `multi_head`, `gpt`, or `compare` to run
+  all four models in sequence.
 - `optimizer`: `adam` or `adamw`.
-- `device`: `auto`, `cpu`, or `cuda`.
+- `device`: `auto`, `cpu`, `cuda` (NVIDIA GPU), or `xpu` (Intel GPU).
 - `seed`: random seed used to initialize the run.
 - `train_file` / `validation_file`: corpus filenames inside `data/`.
 - `max_new_tokens`: number of characters to generate after training.
@@ -187,13 +220,32 @@ including digits, are removed.
 - `block_size`: characters in each input sequence.
 - `n_embd`: width of token and position embeddings.
 - `n_head`: number of parallel causal attention heads for `multi_head`.
-  `n_embd` must be divisible by `n_head`.
+  and `gpt`. `n_embd` must be divisible by `n_head`.
+- `n_layer`: number of transformer blocks stacked in `gpt`.
 - `learning_rate`: selected optimizer's learning rate.
 - `max_iters`: number of training steps.
 - `eval_interval`: steps between loss reports.
-- `eval_iters`: batches averaged for each loss report.
+- `eval_iters`: batches averaged for each loss report. Each report costs
+  `2 × eval_iters` forward passes, so keep it small relative to
+  `eval_interval`; 20 gives stable numbers here.
 
 ## Models
+
+`gpt` is the full model: character and position embeddings, then `n_layer`
+transformer blocks, then a final LayerNorm and the output layer. Each block
+does two things, each wrapped in a residual connection (`x = x + ...`) with
+LayerNorm before it:
+
+1. **Multi-head attention**: each position gathers information from earlier
+   positions (communication).
+2. **Feed-forward**: a small two-layer network, 4× wider in the middle,
+   processes each position on its own (computation).
+
+The residual connections let gradients flow straight through the stack, and
+LayerNorm keeps values in a stable range; together they are what make
+stacking more blocks improve the model instead of making it harder to train.
+The simpler models below are the same idea with pieces missing, which the
+comparison makes visible.
 
 The `multi_head` model combines character and position embeddings, then
 processes them with multiple causal attention heads in parallel. Each head
@@ -203,7 +255,7 @@ prevents a position from looking at future characters.
 
 `SingleHeadLanguageModel` and `BigramLanguageModel` remain in `model.py` as
 simpler alternatives. Change the `model` setting in `config.json` to select
-one when running the program. Set it to `compare` to train all three with the
+one when running the program. Set it to `compare` to train all four with the
 same configured training and evaluation settings and log validation loss,
 character-level perplexity, and training time for each. Comparison mode does
 not generate a text sample; single-model mode does.
@@ -219,9 +271,12 @@ Cross-entropy loss measures how well those scores predict the targets;
 backpropagation and the optimizer update the model parameters to reduce that
 loss.
 
-Every `eval_interval` training steps, the program samples `eval_iters` batches
-from both the training and validation splits and averages their losses. This
-is a measurement only: evaluation does not update the model. The program also
+Every `eval_interval` training steps, the program averages the loss over
+`eval_iters` batches from both the training and validation splits. It uses the
+same batches every time, so changes in the numbers come from the model rather
+than from which text was sampled. This is a measurement only: evaluation does
+not update the model, and its time is not counted in the reported training
+time. The program also
 logs character-level perplexity, calculated as `exp(loss)`. Validation loss
 and perplexity are useful for comparing models on data that was not used for
 their parameter updates.
@@ -233,6 +288,6 @@ attention divides that width among `n_head` heads, so `n_embd` must be
 divisible by `n_head`. The bigram model does not use position embeddings or
 attention, so `n_embd` and `n_head` do not affect it.
 
-The repository's `license` file covers the project code. Any external corpus
+The repository's `LICENSE` file covers the project code. Any external corpus
 you use may have separate terms or attribution requirements; check the
 license provided by its source.

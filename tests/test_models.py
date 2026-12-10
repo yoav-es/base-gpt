@@ -6,6 +6,8 @@ import torch
 from head import Head, MultiHeadAttention
 from model import (
     BigramLanguageModel,
+    Block,
+    GPTLanguageModel,
     MultiHeadLanguageModel,
     SingleHeadLanguageModel,
 )
@@ -20,6 +22,13 @@ from model import (
             vocab_size=7,
             n_embd=8,
             n_head=2,
+            block_size=6,
+        ),
+        GPTLanguageModel(
+            vocab_size=7,
+            n_embd=8,
+            n_head=2,
+            n_layer=2,
             block_size=6,
         ),
     ],
@@ -48,6 +57,13 @@ def test_models_return_logits_loss_and_backpropagate(model):
             n_head=2,
             block_size=6,
         ),
+        GPTLanguageModel(
+            vocab_size=7,
+            n_embd=8,
+            n_head=2,
+            n_layer=2,
+            block_size=6,
+        ),
     ],
 )
 def test_models_generate_requested_number_of_tokens(model):
@@ -66,6 +82,13 @@ def test_models_generate_requested_number_of_tokens(model):
             vocab_size=7,
             n_embd=8,
             n_head=2,
+            block_size=4,
+        ),
+        GPTLanguageModel(
+            vocab_size=7,
+            n_embd=8,
+            n_head=2,
+            n_layer=1,
             block_size=4,
         ),
     ],
@@ -119,3 +142,53 @@ def test_multihead_attention_validates_head_configuration(
 ):
     with pytest.raises(ValueError, match=message):
         MultiHeadAttention(n_embd=n_embd, n_head=n_head, block_size=4)
+
+
+def test_block_preserves_shape():
+    block = Block(n_embd=12, n_head=3, block_size=6)
+
+    assert block(torch.randn(2, 6, 12)).shape == (2, 6, 12)
+
+
+def test_gpt_does_not_use_future_positions():
+    # A language model must predict position t from positions <= t only.
+    # Changing later characters must not change earlier predictions.
+    torch.manual_seed(3)
+    model = GPTLanguageModel(
+        vocab_size=7, n_embd=8, n_head=2, n_layer=2, block_size=6
+    )
+    original = torch.randint(0, 7, (1, 6))
+    changed_future = original.clone()
+    changed_future[:, 4:] = (original[:, 4:] + 1) % 7
+
+    with torch.no_grad():
+        original_logits, _ = model(original)
+        changed_logits, _ = model(changed_future)
+
+    assert torch.allclose(original_logits[:, :4], changed_logits[:, :4], atol=1e-6)
+
+
+def test_gpt_rejects_zero_layers():
+    with pytest.raises(ValueError, match="n_layer"):
+        GPTLanguageModel(vocab_size=7, n_embd=8, n_head=2, n_layer=0, block_size=4)
+
+
+def test_gpt_learns_a_repeating_pattern():
+    # "abcd" repeated is fully predictable from the previous character, so a
+    # working model and training step must drive the loss close to zero.
+    # Before training, the loss is about ln(4) = 1.39 (a uniform guess).
+    torch.manual_seed(0)
+    data = torch.tensor([0, 1, 2, 3] * 4)
+    inputs, targets = data[:-1].unsqueeze(0), data[1:].unsqueeze(0)
+    model = GPTLanguageModel(
+        vocab_size=4, n_embd=16, n_head=2, n_layer=2, block_size=15
+    )
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
+
+    for _ in range(100):
+        _, loss = model(inputs, targets)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+    assert loss.item() < 0.05
